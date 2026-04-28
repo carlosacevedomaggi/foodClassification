@@ -1,0 +1,6 @@
+# Use NumPy 1.26.x with NVIDIA Jetson PyTorch wheels (avoid NumPy 2.x).
+numpy>=1.26.1,<2
+torch>=2.0.0
+torchvision>=0.15.0
+matplotlib
+pillow

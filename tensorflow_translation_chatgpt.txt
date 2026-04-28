@@ -1,0 +1,158 @@
+Translating the Food-101 CNN training script from PyTorch to TensorFlow / Keras
+================================================================================
+
+
+This note maps the existing PyTorch model and training loop in
+FoodClassification_training.py to an equivalent TensorFlow 2 (Keras) program.
+The goal is the same: classify Food-101 (101 classes) with 64x64 RGB inputs.
+
+1. Model architecture (one-to-one mapping)
+------------------------------------------
+
+PyTorch (your Net) uses this order for the first block:
+  Conv2d(3->32, 3x3, padding=1, stride=1) -> ReLU -> MaxPool2d(2, stride=2)
+
+Second block:
+  Conv2d(32->64, 3x3, padding=1, stride=1) -> ReLU -> MaxPool2d(2, stride=2)
+
+Then:
+  Flatten -> Linear(64*16*16 -> 256) -> ReLU -> Linear(256 -> 101)
+
+TensorFlow / Keras (Functional or Sequential API) equivalent:
+
+  - layers.Conv2D(32, 3, padding='same', strides=1, activation='relu')
+  - layers.MaxPooling2D(pool_size=2, strides=2)
+
+  - layers.Conv2D(64, 3, padding='same', strides=1, activation='relu')
+  - layers.MaxPooling2D(pool_size=2, strides=2)
+
+  - layers.Flatten()
+  - layers.Dense(256, activation='relu')
+  - layers.Dense(101)   # no softmax here if using from_logits=True in loss
+
+Notes:
+  - PyTorch nn.Conv2d with padding=1 and kernel 3 on 64x64 is the same idea as
+    Keras Conv2D(..., padding='same', kernel_size=3).
+  - After two 2x2 stride-2 pools, spatial size is 16x16, so the flatten size
+    is 64 * 16 * 16 = 16384, matching your fc1 input.
+
+2. Loss function
+----------------
+
+PyTorch: nn.CrossEntropyLoss() expects raw logits of shape (batch, 101) and
+integer labels of shape (batch,).
+
+Keras: use
+  loss=tf.keras.losses.SparseCategoricalCrossentropy(from_logits=True)
+because your last layer is linear (logits), not softmax.
+
+If you instead add activation='softmax' on the last Dense, set from_logits=False
+and use the same loss name without from_logits.
+
+3. Optimizer and learning-rate schedule
+---------------------------------------
+
+PyTorch:
+  optim.SGD(net.parameters(), lr=0.01, momentum=0.9)
+  StepLR(optimizer, step_size=7, gamma=0.1)
+
+Keras:
+  optimizer=tf.keras.optimizers.SGD(learning_rate=0.01, momentum=0.9)
+
+For StepLR (multiply LR by 0.1 every 7 epochs), use a callback:
+  tf.keras.callbacks.LearningRateScheduler(
+      lambda epoch, lr: 0.01 * (0.1 ** (epoch // 7))
+  )
+or tf.keras.optimizers.schedules if you prefer a schedule object.
+
+4. Data and preprocessing
+-------------------------
+
+PyTorch uses torchvision.datasets.Food101 with:
+  - Resize(64, 64)
+  - RandomHorizontalFlip() on train only
+  - ToTensor()  -> scales to [0, 1]
+  - Normalize((0.5,)*3, (0.5,)*3)  -> roughly [-1, 1]
+
+Keras options:
+
+  A) tensorflow_datasets (tfds):
+     Load 'food101', decode images, resize to 64x64, apply horizontal flip
+     on training split only, then map x to (x / 255.0 - 0.5) / 0.5 for train
+     and test. Labels are integers 0..100; use SparseCategoricalCrossentropy.
+
+  B) tf.keras.utils.image_dataset_from_directory:
+     Only if you export Food-101 into class folders; same augmentation with
+     layers.RandomFlip or tf.image.random_flip_left_right in a tf.data map.
+
+Use batch size 128 and shuffle training data to mirror the PyTorch script.
+
+5. Training loop vs model.fit
+-----------------------------
+
+Your PyTorch code uses an explicit epoch loop with forward, backward, and a
+validation pass each epoch.
+
+Keras equivalent:
+
+  model.compile(
+      optimizer=...,
+      loss=tf.keras.losses.SparseCategoricalCrossentropy(from_logits=True),
+      metrics=['sparse_categorical_accuracy'],
+  )
+  history = model.fit(train_ds, epochs=num_epochs, validation_data=test_ds,
+                      callbacks=[lr_callback, ...])
+
+history.history['loss'] and ['val_sparse_categorical_accuracy'] correspond to
+your train loss and validation accuracy lists for plotting.
+
+6. Saving the model
+-------------------
+
+PyTorch: torch.save(net.state_dict(), 'food101_model.pth')
+
+Keras:
+  model.save('food101_model.keras')   # full model
+  or model.save_weights('food101_weights.weights.h5')
+
+Loading later differs: state_dict vs full SavedModel / weights-only.
+
+7. GPU on Jetson (and embedded NVIDIA)
+--------------------------------------
+
+The same idea applies as with PyTorch: install a TensorFlow build that matches
+your JetPack / CUDA stack (NVIDIA provides TensorFlow packages for Jetson, or
+use a supported container). A generic pip tensorflow on aarch64 may not enable
+GPU. Verify with:
+
+  tf.config.list_physical_devices('GPU')
+
+8. Behavioral differences to expect
+-----------------------------------
+
+- Initialization: PyTorch and Keras default weight initialization differ, so
+  early loss curves will not match run-for-run unless you fix random seeds and
+  align initializer types.
+- Numerics: small floating-point differences are normal.
+- torch.backends.cudnn.benchmark has no direct one-liner; Keras/TF selects
+  kernels automatically. Mixed precision (optional) is a separate topic.
+
+9. Minimal skeleton (illustrative only)
+---------------------------------------
+
+  import tensorflow as tf
+
+  inputs = tf.keras.Input(shape=(64, 64, 3))
+  x = tf.keras.layers.Conv2D(32, 3, padding='same', activation='relu')(inputs)
+  x = tf.keras.layers.MaxPooling2D(2)(x)
+  x = tf.keras.layers.Conv2D(64, 3, padding='same', activation='relu')(x)
+  x = tf.keras.layers.MaxPooling2D(2)(x)
+  x = tf.keras.layers.Flatten()(x)
+  x = tf.keras.layers.Dense(256, activation='relu')(x)
+  outputs = tf.keras.layers.Dense(101)(x)
+  model = tf.keras.Model(inputs, outputs)
+
+Wire train_ds / val_ds from tfds or disk as described above, then compile and fit.
+
+This is enough to reproduce the same *structure* and *training intent* as your
+PyTorch script in TensorFlow.

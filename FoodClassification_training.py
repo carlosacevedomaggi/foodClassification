@@ -22,9 +22,16 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import torch.optim as optim
-import torchvision
-import torchvision.transforms as transforms
+import matplotlib
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+
+from food101_dataset import Food101, pil_to_tensor_train, pil_to_tensor_eval
+
+# Jetson / CUDA: use pinned memory and cuDNN autotune for steady input shapes
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+if device.type == "cuda":
+    torch.backends.cudnn.benchmark = True
 
 
 
@@ -39,48 +46,61 @@ class Net(nn.Module):
         self.relu2 = nn.ReLU()
         self.maxpool2 = nn.MaxPool2d(2, stride=2)
         self.fc1 = nn.Linear(64*16*16, 256)
+        self.dropout = nn.Dropout(0.3)
         self.fc2 = nn.Linear(256, 101)
 
     def forward(self, x):
-        x = self.maxpool1(self.relu1(self.conv1(x))) # → 32x14x14
-        x = self.maxpool2(self.relu2(self.conv2(x))) # → 64x7x7
-        x = torch.flatten(x, 1)                      # → 64*7*7=3136 -> then to 64*16*16 for third run
+        # 64x64 input → 32x32 → 16x16 after pools
+        x = self.maxpool1(self.relu1(self.conv1(x)))
+        x = self.maxpool2(self.relu2(self.conv2(x)))
+        x = torch.flatten(x, 1)                      # 64 * 16 * 16
         x = F.relu(self.fc1(x))                      # → 256
+        x = self.dropout(x)
         x = self.fc2(x)                              # → 101
         return x
 
-criterion = nn.CrossEntropyLoss()
+criterion = nn.CrossEntropyLoss(label_smoothing=0.05)
 
-
-device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 net = Net().to(device)
-optimizer = optim.SGD(net.parameters(), lr=0.01, momentum=0.9)   #Changed the learning rate from 0.001to 0.01 for second run. 
+# weight_decay: L2 regularization on weights (reduces overfitting)
+optimizer = optim.SGD(
+    net.parameters(), lr=0.01, momentum=0.9, weight_decay=5e-4
+)   #Changed the learning rate from 0.001to 0.01 for second run. 
 scheduler = optim.lr_scheduler.StepLR(optimizer, step_size=7, gamma=0.1)  #Added a scheduler to the optimizer on second run 
 
-transform_train = transforms.Compose([
-    transforms.Resize((64, 64)), #changed from 28 to 64 for third run
-    transforms.RandomHorizontalFlip(),
-    transforms.ToTensor(),
-    transforms.Normalize((0.5, 0.5, 0.5), (0.5, 0.5, 0.5))
-])
+trainset = Food101(
+    root="./data",
+    split="train",
+    download=True,
+    transform=pil_to_tensor_train,
+)
+testset = Food101(
+    root="./data",
+    split="test",
+    download=True,
+    transform=pil_to_tensor_eval,
+)
 
-transform_test = transforms.Compose([
-    transforms.Resize((64, 64)), #changed from 28 to 64 for third run
-    transforms.ToTensor(),
-    transforms.Normalize((0.5, 0.5, 0.5), (0.5, 0.5, 0.5))
-])
+# Jetson Orin: batch 128 can exhaust unified memory; lower if you see NVML/allocator errors.
+_batch = 32 if device.type == "cuda" else 128
+_pin = device.type == "cuda"
+trainloader = torch.utils.data.DataLoader(
+    trainset, batch_size=_batch, shuffle=True, num_workers=0, pin_memory=_pin
+)
+testloader = torch.utils.data.DataLoader(
+    testset, batch_size=_batch, shuffle=False, num_workers=0, pin_memory=_pin
+)
 
-trainset = torchvision.datasets.Food101(root='./data', split='train',
-                                         download=True, transform=transform_train)
-testset  = torchvision.datasets.Food101(root='./data', split='test',
-                                         download=True, transform=transform_test)
-
-trainloader = torch.utils.data.DataLoader(trainset, batch_size=128, shuffle=True, num_workers=0)
-testloader  = torch.utils.data.DataLoader(testset, batch_size=128, shuffle=False, num_workers=0)
-
-num_epochs = 20
+num_epochs = 150
+# Stop if validation does not improve for this many epochs (0 = disabled)
+early_stop_patience = 5
 train_losses = []
 val_accuracies = []
+best_val = -1.0
+best_state = None
+epochs_no_improve = 0
+
+print(f"Device: {device}" + (f" ({torch.cuda.get_device_name(0)})" if device.type == "cuda" else ""))
 
 for epoch in range(num_epochs):
     net.train()
@@ -88,7 +108,8 @@ for epoch in range(num_epochs):
     num_batches = 0
 
     for inputs, labels in trainloader:
-        inputs, labels = inputs.to(device), labels.to(device)
+        inputs = inputs.to(device, non_blocking=_pin)
+        labels = labels.to(device, non_blocking=_pin)
 
         optimizer.zero_grad()
         outputs = net(inputs)
@@ -107,7 +128,8 @@ for epoch in range(num_epochs):
     correct, total = 0, 0
     with torch.no_grad():
         for inputs, labels in testloader:
-            inputs, labels = inputs.to(device), labels.to(device)
+            inputs = inputs.to(device, non_blocking=_pin)
+            labels = labels.to(device, non_blocking=_pin)
             outputs = net(inputs)
             _, predicted = torch.max(outputs, 1)
             total += labels.size(0)
@@ -116,7 +138,20 @@ for epoch in range(num_epochs):
     accuracy = 100.0 * correct / total
     val_accuracies.append(accuracy)
     print(f'Epoch [{epoch+1}/{num_epochs}]  Loss: {avg_loss:.4f}  Val Accuracy: {accuracy:.2f}%')
+    if accuracy > best_val:
+        best_val = accuracy
+        best_state = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
+        epochs_no_improve = 0
+        print(f"  (new best val accuracy: {best_val:.2f}%)")
+    else:
+        epochs_no_improve += 1
     scheduler.step()
+    if early_stop_patience > 0 and epochs_no_improve >= early_stop_patience:
+        print(
+            f"Early stopping: no val improvement for {early_stop_patience} epochs "
+            f"(best {best_val:.2f}%)."
+        )
+        break
 
 fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 4))
 ax1.plot(train_losses)
@@ -129,8 +164,12 @@ ax2.set_xlabel('Epoch')
 ax2.set_ylabel('Accuracy (%)')
 plt.tight_layout()
 plt.savefig('training_curves.png')
-plt.show()
+plt.close()
 
-# Save the model
-torch.save(net.state_dict(), 'food101_model.pth')
-print("model saved")
+# Save best validation weights so inference matches the generalizing checkpoint
+if best_state is not None:
+    torch.save(best_state, "food101_model.pth")
+    print(f"model saved (best val accuracy: {best_val:.2f}%)")
+else:
+    torch.save(net.state_dict(), "food101_model.pth")
+    print("model saved")

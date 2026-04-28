@@ -1,8 +1,9 @@
-import torch 
+import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from PIL import Image
-from torchvision import transforms 
+
+from food101_dataset import pil_to_tensor_eval
 
 #recreating model architecture for testing 
 
@@ -15,7 +16,8 @@ class Net(nn.Module):
         self.conv2 = nn.Conv2d(32, 64, 3, padding=1, stride=1)
         self.relu2 = nn.ReLU()
         self.maxpool2 = nn.MaxPool2d(2, stride=2)
-        self.fc1 = nn.Linear(64*7*7, 256)
+        self.fc1 = nn.Linear(64 * 16 * 16, 256)
+        self.dropout = nn.Dropout(0.3)
         self.fc2 = nn.Linear(256, 101)
 
     def forward(self, x):
@@ -23,14 +25,15 @@ class Net(nn.Module):
         x = self.maxpool2(self.relu2(self.conv2(x)))
         x = torch.flatten(x, 1)
         x = F.relu(self.fc1(x))
+        x = self.dropout(x)
         x = self.fc2(x)
         return x
 
 #load the weights 
 
 device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-net = Net(num_classes=101).to(device)
-net.load_state_dict(torch.load('food101_model.pth', map_location=device))
+net = Net().to(device)
+net.load_state_dict(torch.load("food101_model.pth", map_location=device))
 net.eval()
 print("Model loaded")
 
@@ -59,17 +62,10 @@ food_classes = [
     'sushi', 'tacos', 'takoyaki', 'tiramisu', 'tuna_tartare', 'waffles'
 ]
 
-#preprocess the image same way as training script
+# preprocess the image same way as training script (eval: no random flip)
 
-transform = transforms.Compose([
-    transforms.Resize((28, 28)),
-    transforms.ToTensor(),
-    transforms.Normalize((0.5, 0.5, 0.5), (0.5, 0.5, 0.5))
-])
-
-# Load any image file
-img = Image.open('food.jpg').convert('RGB')
-img_tensor = transform(img).unsqueeze(0).to(device)  # add batch dimension → (1, 3, 28, 28)
+img = Image.open("food.jpg").convert("RGB")
+img_tensor = pil_to_tensor_eval(img).unsqueeze(0).to(device)  # (1, 3, 64, 64)
 
 
 #run image through model
